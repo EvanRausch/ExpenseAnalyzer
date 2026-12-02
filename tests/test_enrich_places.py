@@ -1,5 +1,6 @@
 """Tests for the Google Places step of the enrichment pipeline (Google itself is faked)."""
 
+import pytest
 import requests
 
 from src import enrich_transactions as enrich
@@ -58,3 +59,42 @@ def test_other_errors_skip_one_merchant_and_carry_on(monkeypatch):
     assert "A" not in cache
     assert cache["B"] == enrich._EMPTY_PLACE
     assert cache["C"]["place_name"] == "Cafe C"
+
+
+def test_gemini_overload_is_retried(monkeypatch):
+    calls = []
+
+    class Models:
+        def generate_content(self, **_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError(
+                    "503 UNAVAILABLE. This model is experiencing high demand"
+                )
+            return type("Response", (), {"text": '[{"merchant_name": "Cafe"}]'})()
+
+    monkeypatch.setattr(enrich, "GEMINI_API_KEY", "test")
+    monkeypatch.setattr(
+        enrich.genai, "Client", lambda **_kwargs: type("C", (), {"models": Models()})()
+    )
+    monkeypatch.setattr(enrich.time, "sleep", lambda _seconds: None)
+
+    assert enrich._call_gemini(["CAFE"]) == [{"merchant_name": "Cafe"}]
+    assert len(calls) == 2
+
+
+def test_gemini_daily_quota_is_not_waited_for(monkeypatch):
+    class Models:
+        def generate_content(self, **_kwargs):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED. {'retryDelay': '19800s'}")
+
+    monkeypatch.setattr(enrich, "GEMINI_API_KEY", "test")
+    monkeypatch.setattr(
+        enrich.genai, "Client", lambda **_kwargs: type("C", (), {"models": Models()})()
+    )
+    waits = []
+    monkeypatch.setattr(enrich.time, "sleep", waits.append)
+
+    with pytest.raises(RuntimeError):
+        enrich._call_gemini(["CAFE"])
+    assert waits == []

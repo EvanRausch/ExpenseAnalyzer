@@ -1,10 +1,20 @@
 import Foundation
+import FirebaseAuth
 import Security
 
 /// Where the phone's data lives: the server deployed with deploy/cloud.sh.
 enum Server {
     static let defaultURL = URL(
         string: "https://expenseanalyzer-1049746016384.northamerica-northeast1.run.app")!
+
+    static func permitsCredentials(_ url: URL) -> Bool {
+        guard let host = url.host()?.lowercased(), !host.isEmpty,
+            url.user() == nil, url.password() == nil
+        else { return false }
+        return url.scheme?.lowercased() == "https"
+            || (url.scheme?.lowercased() == "http"
+                && ["localhost", "127.0.0.1", "::1"].contains(host))
+    }
 }
 
 /// Sends one HTTP request. URLSession in the app; a stand-in in tests and the simulator.
@@ -26,6 +36,7 @@ struct SyncStatus: Codable, Equatable {
     var syncing = false
     var lastSync: String?
     var error = ""
+    var hasEmailSignIn: Bool?
 
     var lastSyncDate: Date? {
         lastSync.flatMap { ISO8601DateFormatter().date(from: $0) }
@@ -34,9 +45,14 @@ struct SyncStatus: Codable, Equatable {
 
 /// The server's API, as seen by one signed-in device.
 struct API: Sendable {
+    static let firebaseSession = "__firebase_session__"
     var server: URL
     var token: String?
     var transport: any Transport
+    var firebaseToken: @Sendable () async throws -> String = {
+        guard let user = Auth.auth().currentUser else { throw Failure.signedOut }
+        return try await user.getIDToken()
+    }
 
     enum Failure: LocalizedError, Equatable {
         /// The server no longer accepts the token
@@ -76,7 +92,14 @@ struct API: Sendable {
         request.httpMethod = method
         request.timeoutInterval = 30
         if let token {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            if token == Self.firebaseSession {
+                guard Server.permitsCredentials(server) else {
+                    throw Failure.server("Email sign-in requires a secure HTTPS server.")
+                }
+                request.setValue("Bearer \(try await firebaseToken())", forHTTPHeaderField: "Authorization")
+            } else {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
         }
         if let body {
             request.httpBody = body

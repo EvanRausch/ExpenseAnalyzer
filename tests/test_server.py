@@ -21,6 +21,7 @@ from server.db import (
     ROW_FIELDS,
     Bank,
     Document,
+    FirebaseIdentity,
     Job,
     Login,
     Transaction,
@@ -127,6 +128,179 @@ def _edit(server, headers, **edit):
 # ---------------------------------------------------------------------------
 # Accounts
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def firebase(monkeypatch):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(
+        api,
+        "_firebase_keys",
+        SimpleNamespace(
+            get_signing_key_from_jwt=lambda token: SimpleNamespace(key=key.public_key())
+        ),
+    )
+    monkeypatch.setenv("FIREBASE_PROJECT_ID", "test-firebase")
+
+    def token(uid, signer=key, **claims):
+        payload = {
+            "iss": "https://securetoken.google.com/test-firebase",
+            "aud": "test-firebase",
+            "sub": uid,
+            "iat": int(time.time()) - 1,
+            "auth_time": int(time.time()) - 1,
+            "exp": int(time.time()) + 600,
+            "email_verified": True,
+            "firebase": {"sign_in_provider": "password"},
+            **claims,
+        }
+        return jwt.encode(payload, signer, algorithm="RS256")
+
+    return token
+
+
+def test_firebase_sign_in_creates_separate_accounts_and_reuses_identity(
+    server, firebase
+):
+    first, second = firebase("one"), firebase("two")
+    for token in (first, first, second):
+        response = server.client.post(
+            "/v1/auth/firebase", json={"identityToken": token}
+        )
+        assert response.status_code == 200
+    with Session(server.engine) as db:
+        assert db.scalar(select(func.count()).select_from(User)) == 2
+        assert db.scalar(select(func.count()).select_from(FirebaseIdentity)) == 2
+
+    one = {"Authorization": f"Bearer {first}"}
+    two = {"Authorization": f"Bearer {second}"}
+    _edit(server, one, type="createCategory", value="Private", group="Other")
+    assert "Private" in _export(server, one)["categories"]
+    assert "Private" not in _export(server, two)["categories"]
+
+
+def test_firebase_link_preserves_existing_data_and_refuses_conflicts(server, firebase):
+    _, legacy = _person(server, rows=[_row()], bank="item-a")
+    _, other = _person(server, rows=[_row(description="other")])
+    token = firebase("existing-person")
+    request = {"identityToken": token}
+    assert (
+        server.client.post(
+            "/v1/auth/firebase/link", headers=legacy, json=request
+        ).status_code
+        == 200
+    )
+    assert (
+        server.client.post(
+            "/v1/auth/firebase/link", headers=legacy, json=request
+        ).status_code
+        == 200
+    )
+    assert (
+        server.client.post(
+            "/v1/auth/firebase/link", headers=other, json=request
+        ).status_code
+        == 409
+    )
+    assert (
+        server.client.post(
+            "/v1/auth/firebase/link",
+            headers=legacy,
+            json={"identityToken": firebase("different")},
+        ).status_code
+        == 409
+    )
+    by_email = {"Authorization": f"Bearer {token}"}
+    assert len(_export(server, by_email)["transactions"]) == 1
+    status = server.client.get("/v1/status", headers=by_email).json()
+    assert status["banks"] == ["Desjardins"]
+    assert status["hasEmailSignIn"] is True
+    unverified = firebase("existing-person", email_verified=False)
+    assert (
+        server.client.get(
+            "/v1/export", headers={"Authorization": f"Bearer {unverified}"}
+        ).status_code
+        == 403
+    )
+    assert server.client.post("/v1/auth/firebase/link", json=request).status_code == 401
+
+
+def test_firebase_rejects_unverified_wrong_project_forged_and_expired_tokens(
+    server, firebase
+):
+    stranger = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    invalid = [
+        firebase("one", email_verified=False),
+        firebase("one", aud="another-project"),
+        firebase("one", iss="https://securetoken.google.com/another-project"),
+        firebase("one", exp=int(time.time()) - 5),
+        firebase("one", auth_time=int(time.time()) + 600),
+        firebase("one", firebase={"sign_in_provider": "anonymous"}),
+        firebase("", signer=stranger),
+        firebase("one", signer=stranger),
+    ]
+    for token in invalid:
+        assert server.client.post(
+            "/v1/auth/firebase", json={"identityToken": token}
+        ).status_code in (401, 403)
+        assert server.client.get(
+            "/v1/export", headers={"Authorization": f"Bearer {token}"}
+        ).status_code in (401, 403)
+    with Session(server.engine) as db:
+        assert db.scalar(select(func.count()).select_from(User)) == 0
+
+
+def test_unlinked_firebase_identity_cannot_read_existing_data(server, firebase):
+    _person(server, rows=[_row()])
+    token = firebase("not-yet-linked")
+    assert (
+        server.client.get(
+            "/v1/export", headers={"Authorization": f"Bearer {token}"}
+        ).status_code
+        == 401
+    )
+    assert (
+        server.client.post(
+            "/v1/auth/firebase", json={"identityToken": token}
+        ).status_code
+        == 200
+    )
+    assert _export(server, {"Authorization": f"Bearer {token}"})["transactions"] == []
+
+
+def test_firebase_identity_is_removed_with_its_account(server, firebase):
+    _, legacy = _person(server, rows=[_row()])
+    token = firebase("to-delete")
+    assert (
+        server.client.post(
+            "/v1/auth/firebase/link", headers=legacy, json={"identityToken": token}
+        ).status_code
+        == 200
+    )
+    by_email = {"Authorization": f"Bearer {token}"}
+    assert server.client.delete("/v1/account", headers=by_email).status_code == 200
+    assert server.client.get("/v1/export", headers=by_email).status_code == 401
+    with Session(server.engine) as db:
+        assert db.get(FirebaseIdentity, "to-delete") is None
+
+
+def test_firebase_configuration_and_key_failures_are_reported(
+    server, firebase, monkeypatch
+):
+    token = firebase("one")
+    monkeypatch.delenv("FIREBASE_PROJECT_ID")
+    response = server.client.post("/v1/auth/firebase", json={"identityToken": token})
+    assert response.status_code == 503
+    monkeypatch.setenv("FIREBASE_PROJECT_ID", "test-firebase")
+
+    def unavailable(_token):
+        raise jwt.PyJWKClientConnectionError("unavailable")
+
+    monkeypatch.setattr(
+        api, "_firebase_keys", SimpleNamespace(get_signing_key_from_jwt=unavailable)
+    )
+    response = server.client.post("/v1/auth/firebase", json={"identityToken": token})
+    assert response.status_code == 503
 
 
 def test_requests_without_a_valid_token_are_refused(server):
@@ -264,6 +438,74 @@ def test_deleting_an_account_erases_it_and_disconnects_the_bank(server):
 # ---------------------------------------------------------------------------
 
 
+def test_export_keeps_refunds_as_negative_spending(server):
+    rows = [
+        _row(amount="149.99", account_type="credit", gemini_merchant="Sandbox VR"),
+        _row(
+            amount="-149.99",
+            account_type="credit",
+            gemini_merchant="Sandbox VR",
+            description="REFUND",
+        ),
+        _row(
+            amount="40",
+            account_type="credit",
+            gemini_merchant="Sandbox VR",
+            description="SECOND VISIT",
+        ),
+        _row(
+            amount="-10",
+            account_type="credit",
+            gemini_merchant="Sandbox VR",
+            description="PARTIAL REFUND",
+        ),
+    ]
+    user_id, headers = _person(server, rows=rows)
+
+    export = _export(server, headers)
+    assert [row["amount"] for row in export["transactions"]] == [
+        149.99,
+        -149.99,
+        40,
+        -10,
+    ]
+    assert not any(row["isIncome"] for row in export["transactions"])
+    with Session(server.engine) as db:
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(Transaction)
+                .where(Transaction.user_id == user_id)
+            )
+            == 4
+        )
+
+
+def test_export_lists_received_e_transfers_with_transfers_unless_official(server):
+    def e_transfer(name, amount):
+        return _row(
+            description=f"VIREMENT INTERAC {name}",
+            amount=amount,
+            purchase_mode="transfer",
+            gemini_merchant=name,
+            gemini_category="Transfers received from people",
+        )
+
+    rows = [e_transfer("Marie", "-30"), e_transfer("Client Co", "-900")]
+    _, headers = _person(
+        server, rows=rows, documents={"official_sources": ["Client Co"]}
+    )
+
+    export = _export(server, headers)
+    assert [
+        (t["merchant"], t["amount"], t["category"], t["isIncome"])
+        for t in export["transactions"]
+    ] == [
+        ("Marie", -30, "Transfers to people", False),
+        ("Client Co", -900, "Transfers received from people", True),
+    ]
+
+
 def test_export_is_what_the_mac_app_sends_the_phone(server):
     rows = [
         _row(),
@@ -354,7 +596,13 @@ def test_a_new_account_starts_empty(server):
     assert "Restaurants" in export["categories"]
     assert export["aiAnalysis"] == ""
     status = server.client.get("/v1/status", headers=headers).json()
-    assert status == {"banks": [], "syncing": False, "lastSync": None, "error": ""}
+    assert status == {
+        "banks": [],
+        "syncing": False,
+        "lastSync": None,
+        "error": "",
+        "hasEmailSignIn": False,
+    }
 
 
 def test_changes_from_the_phone_follow_the_mac_rules_and_are_kept(server):
@@ -855,6 +1103,83 @@ def test_a_failed_sync_changes_nothing_and_says_why(server):
         # What was fetched before the failure is not asked for again
         assert json.loads(db.scalar(select(Bank)).state)["cursor"] == "c2"
     assert pipeline.start_job(server.engine, user_id)
+
+
+def test_failed_enrichment_imports_bank_rows_and_keeps_existing_edits(server):
+    stays = _row()
+    removed = _row(description="REMOVED HOLD", pending="1")
+    trashed = _row(description="TRASHED")
+    user_id, headers = _person(
+        server, rows=[stays, removed], trash=[trashed], bank="item-1"
+    )
+    fresh = _row(description="NEW PURCHASE", amount="12.00", pending="1")
+    raw_fields = (
+        "source_file",
+        "account_type",
+        "date",
+        "description",
+        "amount",
+        "pending",
+    )
+
+    def pipeline_run(home):
+        _edit(server, headers, type="setNote", keys=[_key(stays)], value="Keep this")
+        rows = [
+            {field: row[field] for field in raw_fields}
+            for row in (stays, fresh, trashed)
+        ]
+        (home / "data" / pipeline.BANK_ROWS_FILE).write_text(json.dumps(rows))
+        raise RuntimeError("AI categorization unavailable (503)")
+
+    assert pipeline.start_job(server.engine, user_id)
+    assert pipeline.run_job(server.engine, user_id, pipeline_run) is None
+    shown = {
+        row["bankDescription"]: row for row in _export(server, headers)["transactions"]
+    }
+    assert set(shown) == {stays["description"], "NEW PURCHASE"}
+    assert shown[stays["description"]]["notes"] == "Keep this"
+    assert shown[stays["description"]]["merchant"] == "Metro"
+    assert shown["NEW PURCHASE"]["isPending"] is True
+    assert (
+        server.client.get("/v1/status", headers=headers).json()["error"]
+        == "AI categorization unavailable (503)"
+    )
+
+
+def test_worker_saves_downloaded_rows_before_enrichment_fails(tmp_path, monkeypatch):
+    from server import worker
+
+    statements = tmp_path / "data" / "statements"
+    statements.mkdir(parents=True)
+    rows = [_row(description="NEW")]
+    monkeypatch.setattr(
+        plaid_sync, "sync", lambda: SimpleNamespace(new_rows=1, complete=True)
+    )
+    monkeypatch.setattr(plaid_sync, "statements_dir", lambda: statements)
+    monkeypatch.setattr(
+        pipeline.enrich_transactions, "load_all_transactions", lambda folder: rows
+    )
+
+    def failed(**kwargs):
+        raise RuntimeError("AI unavailable")
+
+    monkeypatch.setattr(pipeline.enrich_transactions, "enrich", failed)
+    with pytest.raises(RuntimeError, match="AI unavailable"):
+        worker.main()
+    assert json.loads((statements.parent / pipeline.BANK_ROWS_FILE).read_text()) == rows
+
+
+def test_unclassified_imported_rows_are_retried_instead_of_cached(
+    tmp_path, monkeypatch
+):
+    output = tmp_path / "enriched.csv"
+    _write_csv(
+        output,
+        [_row(), _row(description="NEW", gemini_merchant="", gemini_category="")],
+    )
+    monkeypatch.setattr(pipeline.enrich_transactions, "OUTPUT_FILE", output)
+    cached, _ = pipeline.enrich_transactions._load_cached_enrichment()
+    assert set(cached) == {"ACHAT METRO #123"}
 
 
 def test_moving_to_the_two_level_list_keeps_clear_corrections_and_redoes_the_rest(

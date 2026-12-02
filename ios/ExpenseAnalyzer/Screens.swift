@@ -24,11 +24,12 @@ extension EnvironmentValues {
 
 extension View {
     /// Where a tab's rows lead, given the transactions the tab is currently showing.
-    func drillDown(into transactions: [Transaction]) -> some View {
+    func drillDown(into transactions: [Transaction], showsCategoryBubbles: Bool = false) -> some View {
         navigationDestination(for: Route.self) { route in
             switch route {
             case .categories(let group):
-                CategoriesScreen(group: group, transactions: transactions)
+                CategoriesScreen(
+                    group: group, transactions: transactions, showsBubbles: showsCategoryBubbles)
             case .merchants(let category):
                 MerchantsScreen(
                     category: category,
@@ -57,43 +58,109 @@ struct StatsLink: View {
     }
 }
 
+struct SearchResultsSections: View {
+    @Environment(DataStore.self) private var store
+    let results: TransactionMatches
+    let grandTotal: Double
+
+    var body: some View {
+        if !results.categories.isEmpty {
+            Section("Categories") {
+                ForEach(results.categories) { category in
+                    NavigationLink(value: Route.merchants(category.name)) {
+                        GroupRow(
+                            title: "\(store.emoji(for: category.name)) \(category.name)",
+                            group: category, grandTotal: grandTotal)
+                    }
+                }
+            }
+        }
+        if !results.merchants.isEmpty {
+            Section("Merchants") {
+                ForEach(results.merchants) { merchant in
+                    NavigationLink(value: Route.transactions(merchant.id)) {
+                        GroupRow(
+                            title: merchant.total.name, subtitle: merchant.category,
+                            group: merchant.total, grandTotal: grandTotal)
+                    }
+                }
+            }
+        }
+        if !results.transactions.isEmpty {
+            Section("Transactions") {
+                ForEach(results.transactions) { transaction in
+                    NavigationLink(value: Route.detail(transaction.id)) {
+                        TransactionRow(
+                            transaction: transaction, emoji: store.emoji(for: transaction.category))
+                    }
+                    .swipeActions {
+                        Button("Trash", systemImage: "trash", role: .destructive) {
+                            store.moveToTrash([transaction])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The categories of one group, largest first.
 struct CategoriesScreen: View {
     @Environment(DataStore.self) private var store
     let group: String
     /// The transactions the tab is showing; only this group's are used.
     let transactions: [Transaction]
+    let showsBubbles: Bool
+    @State private var search = ""
 
     var body: some View {
-        let mine = transactions.filter { store.group(of: $0.category) == group }
+        let scoped = transactions.filter { store.group(of: $0.category) == group }
+        let mine = scoped.searching(search)
         let categories = mine.grouped(by: \.category)
         let total = mine.total
+        let groups = [GroupTotal(name: group, total: total, count: mine.count)]
         List {
-            Section {
-                TreemapView(
-                    groups: [GroupTotal(name: group, total: total, count: mine.count)],
-                    transactions: mine, height: 200)
-            }
-            Section("Categories") {
-                NavigationLink(value: Route.transactions(scope)) {
-                    GroupRow(
-                        title: "All",
-                        group: GroupTotal(name: "All", total: total, count: mine.count),
-                        grandTotal: total)
+            if !search.isEmpty {
+                SearchResultsSections(
+                    results: TransactionMatches(in: scoped, query: search), grandTotal: total)
+            } else {
+                Section {
+                    if showsBubbles {
+                        BubbleChartView(groups: groups, transactions: mine, height: 200)
+                    } else {
+                        TreemapView(groups: groups, transactions: mine, height: 200)
+                    }
                 }
-                ForEach(categories) { category in
-                    NavigationLink(value: Route.merchants(category.name)) {
+                Section("Categories") {
+                    NavigationLink(value: Route.transactions(scope)) {
                         GroupRow(
-                            title: "\(store.emoji(for: category.name)) \(category.name)",
-                            subtitle: store.data.categoryDescriptions[category.name] ?? "",
-                            group: category,
-                            grandTotal: total,
-                            color: Palette.color(0),
-                            showsBar: true)
+                            title: "All",
+                            group: GroupTotal(name: "All", total: total, count: mine.count),
+                            grandTotal: total)
+                    }
+                    ForEach(categories) { category in
+                        NavigationLink(value: Route.merchants(category.name)) {
+                            GroupRow(
+                                title: "\(store.emoji(for: category.name)) \(category.name)",
+                                subtitle: store.data.categoryDescriptions[category.name] ?? "",
+                                group: category,
+                                grandTotal: total,
+                                color: Palette.color(0),
+                                showsBar: true)
+                        }
                     }
                 }
             }
         }
+        .overlay {
+            if mine.isEmpty && !search.isEmpty {
+                ContentUnavailableView.search(text: search)
+            }
+        }
+        .searchable(
+            text: $search, placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "Search transactions"
+        )
         .navigationTitle("\(store.emoji(for: group)) \(group)")
         .toolbar { StatsLink(scope: scope) }
     }
@@ -110,37 +177,54 @@ struct MerchantsScreen: View {
     let category: String
     /// The category's transactions.
     let transactions: [Transaction]
+    @State private var search = ""
 
     var body: some View {
-        let total = transactions.total
+        let shown = transactions.searching(search)
+        let total = shown.total
         List {
-            if let description = store.data.categoryDescriptions[category], !description.isEmpty {
-                Section {
-                    Text(description).font(.subheadline).foregroundStyle(.secondary)
+            if !search.isEmpty {
+                SearchResultsSections(
+                    results: TransactionMatches(in: transactions, query: search), grandTotal: total)
+            } else {
+                if let description = store.data.categoryDescriptions[category], !description.isEmpty
+                {
+                    Section {
+                        Text(description).font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
-            }
-            Section("Merchants") {
-                NavigationLink(value: Route.transactions(Scope(category: category))) {
-                    GroupRow(
-                        title: "All",
-                        group: GroupTotal(name: "All", total: total, count: transactions.count),
-                        grandTotal: total)
-                }
-                ForEach(transactions.grouped(by: \.merchant)) { merchant in
-                    NavigationLink(
-                        value: Route.transactions(
-                            Scope(category: category, merchant: merchant.name))
-                    ) {
+                Section("Merchants") {
+                    NavigationLink(value: Route.transactions(Scope(category: category))) {
                         GroupRow(
-                            title: merchant.name,
-                            subtitle: store.data.merchantDescriptions[category]?[merchant.name]
-                                ?? "",
-                            group: merchant,
+                            title: "All",
+                            group: GroupTotal(name: "All", total: total, count: shown.count),
                             grandTotal: total)
+                    }
+                    ForEach(shown.grouped(by: \.merchant)) { merchant in
+                        NavigationLink(
+                            value: Route.transactions(
+                                Scope(category: category, merchant: merchant.name))
+                        ) {
+                            GroupRow(
+                                title: merchant.name,
+                                subtitle: store.data.merchantDescriptions[category]?[merchant.name]
+                                    ?? "",
+                                group: merchant,
+                                grandTotal: total)
+                        }
                     }
                 }
             }
         }
+        .overlay {
+            if shown.isEmpty && !search.isEmpty {
+                ContentUnavailableView.search(text: search)
+            }
+        }
+        .searchable(
+            text: $search, placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "Search transactions"
+        )
         .navigationTitle("\(store.emoji(for: category)) \(category)")
         .toolbar { StatsLink(scope: Scope(category: category)) }
     }
@@ -188,7 +272,9 @@ struct TransactionsScreen: View {
                 }
             }
         }
-        .searchable(text: $search, prompt: "Merchant or description")
+        .searchable(
+            text: $search, placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "Search transactions")
         .navigationTitle(scope.title)
         .toolbar {
             Menu {
@@ -203,13 +289,7 @@ struct TransactionsScreen: View {
     }
 
     private var shown: [Transaction] {
-        let matching =
-            search.isEmpty
-            ? transactions
-            : transactions.filter {
-                $0.bankDescription.localizedCaseInsensitiveContains(search)
-                    || $0.merchant.localizedCaseInsensitiveContains(search)
-            }
+        let matching = transactions.searching(search)
         return switch order {
         case .amount: matching.sorted { $0.size > $1.size }
         case .newest: matching.sorted { $0.date > $1.date }
@@ -263,8 +343,22 @@ struct TransactionDetailScreen: View {
                 }
             }
 
-            // The Mac only edits transactions that are not in the trash
-            if inTrash {
+      if transaction.amount < 0 && !inTrash {
+        Section {
+          Toggle(
+            "Count as income",
+            isOn: Binding(
+              get: { store.isOfficial(transaction.merchant) },
+              set: { store.setOfficial($0, source: transaction.merchant) }))
+        } footer: {
+          Text(
+            "Applies to all money from \(transaction.merchant). When off, money received from people or given back by merchants is subtracted from what you spent instead."
+          )
+        }
+      }
+
+      // The Mac only edits transactions that are not in the trash
+      if inTrash {
                 Section {
                     LabeledContent("Category", value: label(transaction.category))
                     if !transaction.notes.isEmpty {

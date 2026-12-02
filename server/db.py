@@ -57,6 +57,15 @@ class Login(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(default=now)
 
 
+class FirebaseIdentity(Base):
+    """A verified Firebase identity linked to one ExpenseAnalyzer account."""
+
+    __tablename__ = "firebase_identities"
+
+    uid: Mapped[str] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), unique=True)
+
+
 class Transaction(Base):
     __tablename__ = "transactions"
 
@@ -122,7 +131,7 @@ class Job(Base):
     error: Mapped[str] = mapped_column(Text, default="")
 
 
-PERSONAL_TABLES = (Login, Transaction, Document, Bank, Job)
+PERSONAL_TABLES = (FirebaseIdentity, Login, Transaction, Document, Bank, Job)
 
 
 def make_engine(url: str | None = None) -> Engine:

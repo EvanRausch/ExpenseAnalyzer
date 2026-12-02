@@ -85,7 +85,7 @@ _QC_LOCATION_BIAS = {
         "high": {"latitude": 47.1, "longitude": -70.8},
     }
 }
-GEMINI_MAX_RETRIES = 6  # retry budget for 429 responses
+GEMINI_MAX_RETRIES = 6  # retry budget for 429 and 503 responses
 GEMINI_RETRY_BASE = 10.0  # base wait seconds (doubles each retry)
 
 OUTPUT_COLUMNS = [
@@ -383,7 +383,10 @@ def _call_gemini(
                 if delay_match
                 else GEMINI_RETRY_BASE * (2**attempt)
             )
-            if attempt < GEMINI_MAX_RETRIES - 1 and "429" in msg:
+            # 503 means Gemini is briefly overloaded, so it is retried like a 429
+            temporary = "429" in msg or "503" in msg or "UNAVAILABLE" in msg
+            # A daily quota asks to wait hours; waiting would only stall the sync
+            if attempt < GEMINI_MAX_RETRIES - 1 and temporary and wait <= 300:
                 print(
                     f"\n    [rate-limited] waiting {wait:.0f}s before retry {attempt + 2}/{GEMINI_MAX_RETRIES}...",
                     end=" ",
@@ -637,7 +640,11 @@ def _load_cached_enrichment() -> tuple[dict[str, dict], dict[str, dict]]:
                 desc = row.get("description", "").strip()
                 if not desc:
                     continue
-                if desc not in cached_cls:
+                if (
+                    desc not in cached_cls
+                    and row.get("gemini_merchant", "").strip()
+                    and row.get("gemini_category", "").strip()
+                ):
                     cached_cls[desc] = {
                         "purchase_mode": row.get("purchase_mode", ""),
                         "merchant_name": row.get("gemini_merchant", ""),

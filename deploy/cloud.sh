@@ -32,6 +32,7 @@ RUNNER="expenseanalyzer-run"           # the identity the server runs as
 RUNNER_EMAIL="$RUNNER@$PROJECT.iam.gserviceaccount.com"
 URL="https://$SERVICE-$PROJECT_NUMBER.$REGION.run.app"
 BUNDLE_ID="EvanRL.ExpenseAnalyzer"
+FIREBASE_PROJECT_ID="expense-analyses"
 # gemini-2.5-flash, the code's default, only allows 20 requests a day on the free tier
 GEMINI_MODEL="${GEMINI_MODEL:-gemini-3.5-flash}"
 PROFILE="expenseanalyzer"
@@ -252,7 +253,7 @@ else:
       --min-instances 0 --max-instances 1 --concurrency 20 \
       --cpu 1 --memory 1Gi --timeout 300 \
       --add-cloudsql-instances "$CONNECTION" \
-      --set-env-vars "PLAID_ENV=production,APPLE_BUNDLE_ID=$BUNDLE_ID,PLAID_WEBHOOK_URL=$URL/plaid/webhook,GEMINI_MODEL=$GEMINI_MODEL" \
+      --set-env-vars "PLAID_ENV=production,APPLE_BUNDLE_ID=$BUNDLE_ID,FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID,PLAID_WEBHOOK_URL=$URL/plaid/webhook,GEMINI_MODEL=$GEMINI_MODEL" \
       --set-secrets "${set_secrets#,}"
     say "Checking"
     if curl -fsS --max-time 30 "$URL/health" >/dev/null; then

@@ -23,8 +23,106 @@ final class ExpenseAnalyzerUITests: XCTestCase {
             ProcessInfo.processInfo.environment["DATA_FOLDER"],
             "Set TEST_RUNNER_DATA_FOLDER to run this test")
         app = XCUIApplication()
-        app.launchArguments = ["-dataFolder", dataFolder]
+        app.launchArguments = ["-dataFolder", dataFolder, "-summaryChart", "map"]
         app.launch()
+    }
+
+    @MainActor
+    func testSummaryDrillDownShowsCategoryBubbles() {
+        XCTAssert(app.navigationBars["Summary"].waitForExistence(timeout: 20))
+        row("Food & drink").tap()
+
+        let groceries = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier == 'chart' AND label BEGINSWITH 'Supermarkets'")
+        ).firstMatch
+        XCTAssert(groceries.waitForExistence(timeout: 5))
+        let frame = groceries.frame
+        XCTAssertGreaterThan(frame.width, 0)
+        XCTAssertEqual(frame.width, frame.height, accuracy: 1)
+
+        groceries.tap()
+        XCTAssert(row("Maple Market").exists)
+    }
+
+    @MainActor
+    func testTransactionSearchAtEveryLevelStaysInScope() {
+        XCTAssert(app.navigationBars["Summary"].waitForExistence(timeout: 20))
+        app.tabBars.buttons["Transactions"].tap()
+        searchFor("Maple")
+        XCTAssert(row("Maple Market").exists)
+        XCTAssertFalse(app.collectionViews.staticTexts["Categories"].exists)
+        row("Maple Market").tap()
+        XCTAssert(app.navigationBars["Maple Market"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertFalse(app.collectionViews.buttons.matching(
+            NSPredicate(format: "label CONTAINS 'Restaurants' AND identifier != 'chart'")
+        ).firstMatch.exists)
+
+        searchFor("")
+        row("Food & drink").tap()
+        searchFor("Petro")
+        XCTAssert(app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH 'No Results'")
+        ).firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+        searchFor("")
+        row("Supermarkets & grocery stores").tap()
+
+        searchFor("Luna")
+        XCTAssert(app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH 'No Results'")
+        ).firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+        searchFor("Maple")
+        XCTAssert(row("Maple Market").exists)
+        XCTAssertFalse(app.collectionViews.buttons.matching(
+            NSPredicate(format: "label CONTAINS 'Metro' AND identifier != 'chart'")
+        ).firstMatch.exists)
+        row("Maple Market").tap()
+
+        searchFor("Metro")
+        XCTAssert(app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH 'No Results'")
+        ).firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+        searchFor("MAPLE MARKET 0")
+        XCTAssert(row("Maple Market").exists)
+        XCTAssert(app.collectionViews.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH '1 transactions'")
+        ).firstMatch.exists)
+        searchFor("")
+        XCTAssert(row("Maple Market").exists)
+    }
+
+    @MainActor
+    func testSearchOpensTheMatchingCategoryOrIndividualTransaction() {
+        XCTAssert(app.navigationBars["Summary"].waitForExistence(timeout: 20))
+        app.tabBars.buttons["Transactions"].tap()
+        searchFor("Supermarkets")
+        row("Supermarkets & grocery stores").tap()
+        XCTAssert(row("Maple Market").exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        searchFor("MAPLE MARKET 0")
+        XCTAssertFalse(app.collectionViews.staticTexts["Merchants"].exists)
+        row("Maple Market").tap()
+        XCTAssert(app.navigationBars["Transaction"].waitForExistence(timeout: 5))
+        app.swipeUp()
+        XCTAssert(app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS 'MAPLE MARKET 0'")
+        ).firstMatch.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    private func searchFor(_ text: String) {
+        let field = app.searchFields.firstMatch
+        XCTAssert(field.waitForExistence(timeout: 5))
+        field.tap()
+        let previous = (field.value as? String) ?? ""
+        if !previous.isEmpty && previous != "Search transactions" {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count))
+        }
+        if !text.isEmpty {
+            field.typeText(text)
+        }
+        app.keyboards.buttons["Search"].tap()
     }
 
     @MainActor

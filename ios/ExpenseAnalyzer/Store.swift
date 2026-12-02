@@ -1,4 +1,5 @@
 import Foundation
+import FirebaseAuth
 import Observation
 
 /// The phone's copy of the server's data, with the changes still on their way already shown.
@@ -35,7 +36,8 @@ final class DataStore {
     ///
     /// Launch arguments for the simulator and tests: `-serverURL <url>` and `-token <token>`
     /// sign in without the screen; `-dataFolder <path>` answers from that folder's
-    /// `transactions.json` instead of any server.
+    /// `transactions.json` instead of any server (add `-signedOut YES` to start at the sign-in
+    /// screen, for the tutorial's pictures).
     convenience init() {
         let defaults = UserDefaults.standard
         if let path = defaults.string(forKey: "dataFolder"),
@@ -44,7 +46,10 @@ final class DataStore {
             let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
                 UUID().uuidString, isDirectory: true)
             self.init(
-                api: API(server: Server.defaultURL, token: "demo", transport: fixture),
+                api: API(
+                    server: Server.defaultURL,
+                    token: defaults.bool(forKey: "signedOut") ? nil : "demo",
+                    transport: fixture),
                 files: scratch)
             return
         }
@@ -87,12 +92,47 @@ final class DataStore {
         isSignedIn = true
         errorMessage = nil
         await reload()
-        return true
+        return isSignedIn
+    }
+
+    func finishEmailSignIn(identityToken: String, server: URL, link: Bool) async -> Bool {
+        guard Server.permitsCredentials(server) else {
+            errorMessage = "Email sign-in requires a secure HTTPS server."
+            return false
+        }
+        do {
+            let body = try JSONEncoder().encode(["identityToken": identityToken])
+            let endpoint = link ? "/v1/auth/firebase/link" : "/v1/auth/firebase"
+            let registration = link ? api : API(server: server, token: nil, transport: api.transport)
+            _ = try await registration.post(endpoint, body: body)
+            let candidate = API(
+                server: server, token: API.firebaseSession, transport: api.transport,
+                firebaseToken: api.firebaseToken)
+            status = try await candidate.get("/v1/status", as: SyncStatus.self)
+            api = candidate
+            Keychain.write(API.firebaseSession, for: Self.tokenKey)
+            UserDefaults.standard.set(server.absoluteString, forKey: Self.serverKey)
+            isSignedIn = true
+            errorMessage = nil
+            await reload()
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
     }
 
     /// Forget the token on this phone only: it stays valid, so the same token signs in again
     /// (people share one phone between accounts).
     func signOut() {
+        if api.token == API.firebaseSession {
+            do {
+                try Auth.auth().signOut()
+            } catch {
+                errorMessage = "Could not sign out: \(error.localizedDescription)"
+                return
+            }
+        }
         forget(saying: nil)
     }
 
@@ -285,8 +325,8 @@ final class DataStore {
 
     private func rebuild() {
         data = exported.applying(pendingEdits)
-        spending = data.transactions.filter { !$0.isIncome }
-        income = data.transactions.filter(\.isIncome)
+        income = data.transactions.filter { $0.isIncome && $0.amount < 0 }
+        spending = data.transactions.filter { !($0.isIncome && $0.amount < 0) }
     }
 
     private func saveEdits() {

@@ -31,7 +31,7 @@ enum Treemap {
     /// Place `items` (largest first) inside `rect`; areas are proportional to the values.
     static func layout(_ items: [(id: String, value: Double)], in rect: CGRect) -> [String: CGRect]
     {
-        let total = items.reduce(0) { $0 + $1.value }
+        let total = items.reduce(0) { $0 + max($1.value, 0) }
         guard total > 0, rect.width > 0, rect.height > 0 else { return [:] }
         let scale = rect.width * rect.height / total
         var scaled = items.map { ($0.id, $0.value * scale) }.filter { $0.1 > 0 }

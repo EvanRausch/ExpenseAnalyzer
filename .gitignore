@@ -37,6 +37,8 @@ env/
 xcuserdata/
 *.xcuserstate
 DerivedData/
+# Local Firebase configuration
+ios/ExpenseAnalyzer/GoogleService-Info.plist
 
 # Jupyter Notebook
 .ipynb_checkpoints

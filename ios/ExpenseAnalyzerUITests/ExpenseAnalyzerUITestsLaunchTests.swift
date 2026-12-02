@@ -13,6 +13,23 @@ final class ExpenseAnalyzerUITestsLaunchTests: XCTestCase {
         true
     }
 
+    @MainActor
+    func testAccountScreenNavigation() {
+        let app = XCUIApplication()
+        app.launch()
+
+        XCTAssertTrue(app.textFields["email"].waitForExistence(timeout: 10))
+        app.buttons["Create Account"].tap()
+        XCTAssertTrue(app.secureTextFields["Confirm password"].exists)
+        app.buttons["Back to Sign In"].tap()
+        app.buttons["Forgot Password?"].tap()
+        XCTAssertTrue(app.buttons["Send Reset Email"].exists)
+        app.buttons["Back to Sign In"].tap()
+        if !app.buttons["Use an existing token"].exists { app.swipeUp() }
+        app.buttons["Use an existing token"].tap()
+        XCTAssertTrue(app.secureTextFields["token"].exists)
+    }
+
     override func setUpWithError() throws {
         continueAfterFailure = false
     }

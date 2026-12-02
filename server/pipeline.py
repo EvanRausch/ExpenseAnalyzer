@@ -40,6 +40,7 @@ DOCUMENT_FILES = {
     "places_cache": "places_cache.json",
 }
 PIPELINE_OUTPUTS = ("emojis", "summary_descriptions", "places_cache")
+BANK_ROWS_FILE = "bank_transactions.json"
 NEW_BANK_STATE = {"cursor": "", "accounts": {}, "transactions": {}}
 # A sync still marked as running after this long is taken to have died
 STALE_AFTER = datetime.timedelta(hours=1)
@@ -155,16 +156,24 @@ def ingest(
             # Saved even after a failure, so a later sync continues from Plaid's cursor
             bank.state = json.dumps(_bank_state(items[bank.item_id]))
     enriched = data / "enriched_transactions.csv"
-    if not succeeded or not enriched.exists():
-        return
-    for name in PIPELINE_OUTPUTS:
-        body = _read(data / DOCUMENT_FILES[name], None)
-        if body is not None:
-            book.set_document(name, body)
-
-    with enriched.open(encoding="utf-8", errors="replace") as f:
-        fresh = list(csv.DictReader(f))
     key = ledger._tx_key
+    if succeeded and enriched.exists():
+        for name in PIPELINE_OUTPUTS:
+            body = _read(data / DOCUMENT_FILES[name], None)
+            if body is not None:
+                book.set_document(name, body)
+        with enriched.open(encoding="utf-8", errors="replace") as f:
+            fresh = list(csv.DictReader(f))
+    else:
+        snapshot = data / BANK_ROWS_FILE
+        if not snapshot.exists():
+            return
+        raw = json.loads(snapshot.read_text(encoding="utf-8"))
+        if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
+            raise ValueError("Invalid bank transaction snapshot")
+        cached = {key(row): row for row in book.rows}
+        fresh = [{**cached.get(key(row), {}), **row} for row in raw]
+
     trashed = {key(row) for row in book.trash()}
     fresh = [row for row in fresh if key(row) not in trashed]
     fresh_keys = {key(row) for row in fresh}

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import random
 import sys
+import datetime as dt
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -28,12 +29,12 @@ SPENDING = [
     ("Coffee shops & desserts", "Café Olimpico", "credit", 8, 5),
     ("Public transit", "STM", "debit", 6, 97),
     ("Fuel & gas stations", "Petro-Canada", "credit", 4, 55),
-    ("Video & music streaming", "Netflix", "credit", 6, 17),
+    ("Video & music streaming", "Netflix", "credit", 12, 17),
     ("Electronics & computers", "Gadget Depot", "credit", 2, 240),
-    ("Rent", "Landlord", "debit", 6, 1450),
-    ("Phone, internet & TV", "Fizz", "credit", 6, 49),
+    ("Rent", "Landlord", "debit", 12, 1450),
+    ("Phone, internet & TV", "Fizz", "credit", 12, 49),
     ("Pharmacies & drugstores", "Jean Coutu", "credit", 4, 23),
-    ("Gyms & fitness studios", "Econofitness", "credit", 6, 29),
+    ("Gyms & fitness studios", "Econofitness", "credit", 12, 29),
     ("Clothing, shoes & accessories", "Simons", "credit", 2, 120),
 ]
 INCOME = [
@@ -72,6 +73,8 @@ def build() -> dict:
             month = 12 - (i * 11 // max(count - 1, 1))  # spread over the year
             date = f"2026-{month:02d}-{rng.randint(1, 28):02d}"
             amount = round(typical * rng.uniform(0.7, 1.3), 2)
+            if merchant == "Landlord":  # rent is the same every month
+                amount = float(typical)
             row = _row(category, merchant, account, date, amount, index=i)
             # One Gadget Depot purchase starts in the trash, so the test can restore it
             (trash if merchant == "Gadget Depot" and i == 1 else transactions).append(
@@ -87,6 +90,45 @@ def build() -> dict:
     transactions.append(
         _row("Restaurants", "Luna Pizzeria", "credit", "2025-12-20", 51.0, index=99)
     )
+    # A refund a week after the purchase: listed with the merchant, taken off its total
+    simons = min(
+        (t for t in transactions if t["merchant"] == "Simons"), key=lambda t: t["date"]
+    )
+    returned = dt.date.fromisoformat(simons["date"]) + dt.timedelta(days=7)
+    refund = _row(
+        simons["category"],
+        "Simons",
+        "credit",
+        f"{returned}",
+        -simons["amount"],
+        index=9,
+    )
+    transactions.append(refund)
+    # Interac e-Transfers: sent ones are spending, received ones are taken off the total
+    transfer = "Transfers to people"
+    for i in range(8):
+        transactions.append(
+            _row(transfer, "Maya Roy", "debit", f"2026-{i + 4:02d}-10", 180.0, index=i)
+        )
+    transactions.append(_row(transfer, "Sam Tremblay", "debit", "2026-09-12", 35.0))
+    transactions.append(
+        _row(transfer, "Sam Tremblay", "debit", "2026-10-04", -42.0, index=1)
+    )
+    # A roommate paying every month: the Income tab suggests counting it as income.
+    # Relative to today so the suggestion still shows when the screenshots are retaken.
+    month = dt.date.today().replace(day=1)
+    for i in range(5):
+        transactions.append(
+            _row(transfer, "Alex Martin", "debit", f"{month:%Y-%m}-01", -250.0, index=i)
+        )
+        month = (month - dt.timedelta(days=1)).replace(day=1)
+    for t in transactions:
+        if t["category"] == transfer:
+            t["mode"] = "transfer"
+            t["place"] = ""
+            t["summary"] = (
+                f"Interac e-Transfer {'from' if t['amount'] < 0 else 'to'} {t['merchant']}"
+            )
     names = sorted({t["category"] for t in transactions + trash})
     groups = [
         {"name": g, "emoji": categories.GROUP_EMOJI.get(g, "🏷️"), "categories": m}

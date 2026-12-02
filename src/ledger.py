@@ -456,10 +456,8 @@ def _is_incoming_transfer(row: dict) -> bool:
 
 
 def _is_income(row: dict) -> bool:
-    """Any transaction where money came *in* (negative amount on debit side)."""
-    if row.get("account_type") == "debit" and _parse_amount(row.get("amount", 0)) < 0:
-        return True
-    return False
+    """Money coming in is negative in both the bank and credit-card data."""
+    return _parse_amount(row.get("amount", 0)) < 0
 
 
 def _paired_transfers(rows: list[dict]) -> set[int]:
@@ -552,26 +550,115 @@ def transfer_rows(rows: list[dict], store=None) -> list[dict]:
 
 
 def _left_out(rows: list[dict], store=None) -> set[int]:
-    """ids of the rows no view shows: transfers and garbled credit rows."""
+    """ids of the rows no view shows: transfers and noise."""
     return {id(r) for r in transfer_rows(rows, store)} | {
         id(r) for r in rows if _is_garbled_credit_transfer(r)
     }
 
 
+def _merchant_key(row: dict) -> str:
+    return " ".join(
+        (row.get("gemini_merchant") or row.get("description") or "").casefold().split()
+    )
+
+
+RECEIVED_TRANSFER_CATEGORY = "Transfers received from people"
+
+
+def _is_received_transfer(row: dict) -> bool:
+    """Money received from a person (an Interac e-Transfer in, or a cancelled one out)."""
+    return _is_income(row) and row.get("gemini_category") in (
+        *TRANSFER_CATEGORIES,
+        RECEIVED_TRANSFER_CATEGORY,
+    )
+
+
+def _source(row: dict) -> str:
+    """The name the phone lists the row under, which official income sources refer to."""
+    return (row.get("gemini_merchant") or row.get("description") or "").strip()
+
+
+def _is_transfer(row: dict) -> bool:
+    return (
+        row.get("gemini_category") in TRANSFER_CATEGORIES
+        or (row.get("purchase_mode") or "").strip() == "transfer"
+    )
+
+
+def _refunds(rows: list[dict], official: set = frozenset()) -> set[int]:
+    """ids of the incoming rows given back by a merchant the person also paid, which
+    lower what was spent there instead of counting as income. Money from people
+    (e-Transfers) is never a refund, and an official income source is always income."""
+    paid = {
+        _merchant_key(r)
+        for r in rows
+        if _parse_amount(r.get("amount", 0)) > 0 and not _is_transfer(r)
+    }
+    return {
+        id(r)
+        for r in rows
+        if _is_income(r)
+        and _source(r) not in official
+        and not _is_received_transfer(r)
+        and not _is_transfer(r)
+        and (merchant := _merchant_key(r))
+        and merchant in paid
+    }
+
+
+def _received_transfers(rows: list[dict], official: set = frozenset()) -> set[int]:
+    """ids of the e-Transfers received from people, which go with the transfers sent
+    instead of counting as income, unless the sender is an official income source."""
+    return {
+        id(r) for r in rows if _is_received_transfer(r) and _source(r) not in official
+    }
+
+
+def _shown(rows: list[dict], store) -> list[dict]:
+    left_out = _left_out(rows, store)
+    return [r for r in rows if id(r) not in left_out]
+
+
+def refund_rows(rows: list[dict], store=None) -> list[dict]:
+    """Money given back by a merchant (see _refunds): neither spending nor income."""
+    store = store or FileStore()
+    shown = _shown(rows, store)
+    refunds = _refunds(shown, store.official_sources())
+    return [r for r in shown if id(r) in refunds]
+
+
+def received_transfer_rows(rows: list[dict], store=None) -> list[dict]:
+    """e-Transfers received from people (see _received_transfers): not income; the
+    phone lists them under Transfers to people and subtracts them from it."""
+    store = store or FileStore()
+    shown = _shown(rows, store)
+    received = _received_transfers(shown, store.official_sources())
+    return [r for r in shown if id(r) in received]
+
+
 def spending_rows(rows: list[dict], store=None) -> list[dict]:
     """Rows that represent actual money going out (no income, no transfers, no noise)."""
     left_out = _left_out(rows, store)
-    return [r for r in rows if id(r) not in left_out and not _is_income(r)]
+    return [
+        r
+        for r in rows
+        if id(r) not in left_out and _parse_amount(r.get("amount", 0)) > 0
+    ]
 
 
 def income_rows(rows: list[dict], store=None) -> list[dict]:
-    """Income and positive inflows (payroll + money received from other people)."""
-    left_out = _left_out(rows, store)
-    return [r for r in rows if id(r) not in left_out and _is_income(r)]
+    """Incoming money that is income: pay and other inflows, without merchant refunds or
+    e-Transfers received from people (unless the sender is an official income source).
+    """
+    store = store or FileStore()
+    not_income = {id(r) for r in refund_rows(rows, store)} | {
+        id(r) for r in received_transfer_rows(rows, store)
+    }
+    return [r for r in _shown(rows, store) if id(r) not in not_income and _is_income(r)]
 
 
 def visible_rows(rows: list[dict], store=None) -> list[dict]:
-    """All rows except transfers and noise (garbled credit rows)."""
+    """All rows except transfers and noise."""
     left_out = _left_out(rows, store)
     return [r for r in rows if id(r) not in left_out]
 
@@ -705,8 +792,17 @@ def _phone_key(row: dict) -> str:
     return "\x1f".join(str(part) for part in _tx_key(row))
 
 
-def _phone_row(row: dict) -> dict | None:
+def _phone_row(
+    row: dict, refund: bool = False, received_transfer: bool = False
+) -> dict | None:
+    """A refund keeps its negative amount but is not income: the phone subtracts it
+    from what was spent at the merchant. A received e-Transfer is not income either and
+    joins the transfers sent, so it is subtracted from Transfers to people.
+    """
     day = row_date(row)
+    category = _effective_category(
+        {**row, "gemini_category": "Transfers to people"} if received_transfer else row
+    )
     if day is None:
         return None
     merchant = (row.get("gemini_merchant") or row.get("description") or "").strip()
@@ -718,9 +814,9 @@ def _phone_row(row: dict) -> dict | None:
         "summary": row.get("ai_description") or "",
         "bankDescription": row.get("description") or "",
         "amount": _parse_amount(row.get("amount", 0)),
-        "category": _effective_category(row),
+        "category": category,
         "account": row.get("account_type") or "",
-        "isIncome": _is_income(row),
+        "isIncome": _is_income(row) and not (refund or received_transfer),
         "mode": (row.get("purchase_mode") or "").strip(),
         "place": row.get("place_name") or "",
         "phone": row.get("place_phone") or "",
@@ -737,7 +833,17 @@ def _phone_edits(folder: Path) -> list[dict]:
 
 def phone_export(rows: list[dict], store, applied_edits=()) -> dict:
     """Everything the iPhone app displays."""
-    transactions = [p for r in visible_rows(rows, store) if (p := _phone_row(r))]
+    refunds = {id(r) for r in refund_rows(rows, store)}
+    received = {id(r) for r in received_transfer_rows(rows, store)}
+    transactions = [
+        p
+        for r in visible_rows(rows, store)
+        if (
+            p := _phone_row(
+                r, refund=id(r) in refunds, received_transfer=id(r) in received
+            )
+        )
+    ]
     trash = [p for r in store.trash() if (p := _phone_row(r))]
     names = sorted(
         set(all_categories(rows, store)) | {t["category"] for t in transactions + trash}

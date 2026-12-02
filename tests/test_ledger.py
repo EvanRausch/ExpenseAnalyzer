@@ -87,6 +87,7 @@ def test_overall_statistics_group_spending_by_month():
 def no_saved_transfer_descriptions(monkeypatch):
     """Keeps the descriptions saved in the real data folder out of these tests."""
     monkeypatch.setattr(ledger, "_load_transfer_descriptions", lambda: set())
+    monkeypatch.setattr(ledger, "_load_official_sources", lambda: set())
 
 
 class Memory:
@@ -118,6 +119,85 @@ def bank(day, amount, description="Purchase /SHOP", **extra):
 
 def card(day, amount, description="SHOP MONTREAL QC", **extra):
     return {**bank(day, amount, description, **extra), "account_type": "credit"}
+
+
+def test_a_merchant_refund_stays_visible_and_is_neither_spending_nor_income():
+    purchase = card("2026-03-06", "149.99", gemini_merchant="Sandbox VR")
+    refund = card("2026-06-08", "-149.99", gemini_merchant=" sandbox vr ")
+    partial = card("2026-06-09", "-40", gemini_merchant="Sandbox VR")
+    rows = [purchase, refund, partial]
+
+    assert ledger.visible_rows(rows) == rows
+    assert ledger.spending_rows(rows) == [purchase]
+    assert ledger.refund_rows(rows) == [refund, partial]
+    assert ledger.income_rows(rows) == []
+    assert ledger._phone_row(refund, refund=True)["isIncome"] is False
+    assert ledger._phone_row(refund, refund=True)["amount"] == -149.99
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"gemini_merchant": "Employer"},
+        {"gemini_merchant": "Sandbox VR", "purchase_mode": "transfer"},
+    ],
+)
+def test_incoming_money_is_income_unless_a_paid_merchant_gives_it_back(extra):
+    purchase = card("2026-03-06", "149.99", gemini_merchant="Sandbox VR")
+    incoming = bank("2026-03-08", "-60", **extra)
+    rows = [purchase, incoming]
+
+    assert ledger.refund_rows(rows) == []
+    assert ledger.received_transfer_rows(rows) == []
+    assert ledger.income_rows(rows) == [incoming]
+    assert ledger._phone_row(incoming)["isIncome"] is True
+
+
+@pytest.mark.parametrize(
+    "category", ["Transfers received from people", "Interac Transfer"]
+)
+def test_a_received_e_transfer_lowers_transfers_to_that_person(category):
+    sent = bank("2026-03-06", "80", gemini_merchant="Marie", gemini_category=category)
+    received = bank(
+        "2026-03-08", "-30", gemini_merchant="Marie", gemini_category=category
+    )
+    rows = [sent, received]
+
+    assert ledger.income_rows(rows) == []
+    assert ledger.refund_rows(rows) == []
+    assert ledger.received_transfer_rows(rows) == [received]
+    phone = ledger._phone_row(received, received_transfer=True)
+    assert (phone["amount"], phone["isIncome"]) == (-30, False)
+    assert phone["category"] == "Transfers to people"
+
+
+def test_an_e_transfer_from_a_paid_merchant_is_a_transfer_not_a_refund():
+    purchase = card("2026-03-06", "149.99", gemini_merchant="Marie")
+    received = bank(
+        "2026-03-08",
+        "-30",
+        gemini_merchant="Marie",
+        gemini_category="Transfers received from people",
+    )
+    rows = [purchase, received]
+
+    assert ledger.refund_rows(rows) == []
+    assert ledger.received_transfer_rows(rows) == [received]
+    assert ledger.income_rows(rows) == []
+
+
+def test_e_transfers_from_an_official_income_source_stay_income(monkeypatch):
+    monkeypatch.setattr(ledger, "_load_official_sources", lambda: {"Client Co"})
+    received = bank(
+        "2026-03-08",
+        "-900",
+        gemini_merchant="Client Co",
+        gemini_category="Transfers received from people",
+    )
+
+    assert ledger.received_transfer_rows([received]) == []
+    assert ledger.income_rows([received]) == [received]
+    assert ledger._phone_row(received)["category"] == "Transfers received from people"
 
 
 def test_money_leaving_the_bank_and_reaching_the_card_is_a_transfer():

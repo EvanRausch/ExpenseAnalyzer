@@ -6,6 +6,7 @@ and only ever touches the data of the person that token belongs to.
 
 Settings (environment or .env):
     APPLE_BUNDLE_ID     the app's bundle id, which Sign in with Apple tokens must be issued for
+    FIREBASE_PROJECT_ID Firebase project whose email/password identities are accepted
     PLAID_WEBHOOK_URL   this server's public /plaid/webhook address, once it has one
 """
 
@@ -27,6 +28,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -34,6 +36,7 @@ from server import pipeline
 from server.book import Book
 from server.db import (
     Bank,
+    FirebaseIdentity,
     Job,
     User,
     add_login,
@@ -52,6 +55,10 @@ from src import ledger, plaid_sync
 
 APPLE_ISSUER = "https://appleid.apple.com"
 _apple_keys = jwt.PyJWKClient(f"{APPLE_ISSUER}/auth/keys")
+_firebase_keys = jwt.PyJWKClient(
+    "https://www.googleapis.com/service_accounts/v1/jwk/"
+    "securetoken@system.gserviceaccount.com"
+)
 _plaid_keys: dict[str, object] = {}
 # Plaid's limit for how old a webhook may be
 WEBHOOK_MAX_AGE = 300
@@ -63,6 +70,10 @@ NOT_READY_WAIT = 60
 
 class AppleSignIn(BaseModel):
     identityToken: str = Field(max_length=10_000)
+
+
+class FirebaseSignIn(BaseModel):
+    identityToken: str = Field(min_length=1, max_length=10_000)
 
 
 class Edit(BaseModel):
@@ -97,6 +108,44 @@ def apple_user_id(identity_token: str) -> str:
         options={"require": ["exp", "sub"]},
     )
     return claims["sub"]
+
+
+def firebase_user_id(identity_token: str) -> str:
+    project = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+    if not project:
+        raise HTTPException(503, "Email sign-in is not configured on the server")
+    try:
+        key = _firebase_keys.get_signing_key_from_jwt(identity_token).key
+        claims = jwt.decode(
+            identity_token,
+            key,
+            algorithms=["RS256"],
+            audience=project,
+            issuer=f"https://securetoken.google.com/{project}",
+            options={"require": ["exp", "iat", "auth_time", "sub", "aud", "iss"]},
+        )
+    except jwt.PyJWKClientConnectionError:
+        raise HTTPException(
+            503, "The sign-in service is temporarily unavailable"
+        ) from None
+    except jwt.PyJWTError:
+        raise HTTPException(401, "Could not verify the sign-in") from None
+    uid = claims["sub"]
+    auth_time = claims["auth_time"]
+    firebase = claims.get("firebase")
+    if (
+        not isinstance(uid, str)
+        or not 1 <= len(uid) <= 128
+        or isinstance(auth_time, bool)
+        or not isinstance(auth_time, (int, float))
+        or auth_time > time.time()
+        or not isinstance(firebase, dict)
+        or firebase.get("sign_in_provider") != "password"
+    ):
+        raise HTTPException(401, "Could not verify the sign-in")
+    if claims.get("email_verified") is not True:
+        raise HTTPException(403, "Verify your email address before signing in")
+    return uid
 
 
 def verify_plaid_webhook(body: bytes, signature: str) -> None:
@@ -161,7 +210,11 @@ def create_app(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
         db: Session = Depends(database),
     ) -> User:
-        user = user_for_token(db, credentials.credentials) if credentials else None
+        token = credentials.credentials if credentials else ""
+        user = user_for_token(db, token) if token else None
+        if user is None and token.count(".") == 2:
+            identity = db.get(FirebaseIdentity, firebase_user_id(token))
+            user = db.get(User, identity.user_id) if identity else None
         if user is None:
             raise HTTPException(401, "Sign in again")
         return user
@@ -196,6 +249,10 @@ def create_app(
                 f"{finished.isoformat(timespec='seconds')}Z" if finished else None
             ),
             "error": job.error if job else "",
+            "hasEmailSignIn": db.scalar(
+                select(FirebaseIdentity.uid).where(FirebaseIdentity.user_id == user.id)
+            )
+            is not None,
         }
 
     @app.exception_handler(plaid_sync.PlaidError)
@@ -210,6 +267,47 @@ def create_app(
     # ------------------------------------------------------------------
     # Accounts
     # ------------------------------------------------------------------
+
+    @app.post("/v1/auth/firebase")
+    def firebase_sign_in(body: FirebaseSignIn, db: Session = Depends(database)):
+        uid = firebase_user_id(body.identityToken)
+        if db.get(FirebaseIdentity, uid) is None:
+            user = add_user(db)
+            db.flush()
+            db.add(FirebaseIdentity(uid=uid, user_id=user.id))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                if db.get(FirebaseIdentity, uid) is None:
+                    raise
+        return {}
+
+    @app.post("/v1/auth/firebase/link")
+    def link_firebase(
+        body: FirebaseSignIn,
+        user: User = Depends(signed_in),
+        db: Session = Depends(database),
+    ):
+        uid = firebase_user_id(body.identityToken)
+        identity = db.get(FirebaseIdentity, uid)
+        linked = db.scalar(
+            select(FirebaseIdentity).where(FirebaseIdentity.user_id == user.id)
+        )
+        if identity and identity.user_id != user.id or linked and linked.uid != uid:
+            raise HTTPException(
+                409, "This sign-in is already linked to another account"
+            )
+        if identity is None:
+            db.add(FirebaseIdentity(uid=uid, user_id=user.id))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                raise HTTPException(
+                    409, "This sign-in is already linked to an account"
+                ) from None
+        return {}
 
     @app.post("/v1/auth/apple")
     def sign_in(
